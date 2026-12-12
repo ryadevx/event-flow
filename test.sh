@@ -1,9 +1,10 @@
 #!/bin/bash
 # Test script for Event Ticketing Platform
 
-BASE_URL="http://localhost:3000"
+BASE_URL="${BASE_URL:-http://localhost:80}"
 COMPOSE="docker compose -f infrastructure/docker-compose.yml --env-file .env"
 
+echo "=== Target: $BASE_URL ==="
 echo "=== 0. Waiting for services to be ready ==="
 for i in {1..30}; do
   if curl -s "$BASE_URL/events" > /dev/null 2>&1; then
@@ -62,7 +63,15 @@ curl -X POST "$BASE_URL/tickets/purchase" \
   -H "Content-Type: application/json" \
   -d "{\"eventId\":\"$EVENT_ID\",\"quantity\":2}" | jq .
 
-echo -e "\n\n=== 9. View my tickets ==="
+echo -e "\n\n=== 8.5. Test Idempotency (Repeat with same key) ==="
+echo "Sending duplicate purchase request with identical Idempotency-Key: test-key-001"
+curl -X POST "$BASE_URL/tickets/purchase" \
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -H "Idempotency-Key: test-key-001" \
+  -H "Content-Type: application/json" \
+  -d "{\"eventId\":\"$EVENT_ID\",\"quantity\":2}" | jq .
+
+echo -e "\n\n=== 9. View my tickets (Should only show 1 purchase) ==="
 curl -s "$BASE_URL/tickets" \
   -H "Authorization: Bearer $CUSTOMER_TOKEN" | jq .
 

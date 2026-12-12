@@ -6,11 +6,14 @@ import {
 import { HttpService } from '@nestjs/axios';
 import { firstValueFrom } from 'rxjs';
 
+export interface ForwardResponse {
+  status: number;
+  data: unknown;
+}
+
 @Injectable()
 export class AppService {
-  constructor(
-    private readonly httpService: HttpService,
-  ) {}
+  constructor(private readonly httpService: HttpService) {}
 
   async forward(
     method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
@@ -18,9 +21,9 @@ export class AppService {
     body?: unknown,
     headers?: Record<string, string>,
     query?: Record<string, unknown>,
-  ) {
+  ): Promise<ForwardResponse> {
     try {
-      const forwardedHeaders = { ...(headers ?? {}) };
+      const forwardedHeaders = { ...headers };
 
       delete forwardedHeaders['content-length'];
       delete forwardedHeaders['host'];
@@ -33,21 +36,20 @@ export class AppService {
           data: body,
           headers: forwardedHeaders,
           params: query,
+          timeout: 5000,
         }),
       );
 
-      return response.data;
+      return {
+        status: response.status,
+        data: response.data,
+      };
     } catch (error: any) {
       if (error.response) {
-        throw new HttpException(
-          error.response.data,
-          error.response.status,
-        );
+        throw new HttpException(error.response.data, error.response.status);
       }
 
-      throw new BadGatewayException(
-        'Service unavailable',
-      );
+      throw new BadGatewayException('Service unavailable');
     }
   }
 }

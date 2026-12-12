@@ -1,28 +1,67 @@
+import { jest } from '@jest/globals';
 import { Test, TestingModule } from '@nestjs/testing';
-import { EventsService } from './events.service';
-import { db } from '../database/database';
-import { events } from '../database/schema';
 import { CreateEventDto } from './dto/create-event.dto';
 import { UpdateEventDto } from './dto/update-event.dto';
-
-jest.mock('../database/database', () => ({
-  db: {
-    transaction: jest.fn(),
-    select: jest.fn(),
-    update: jest.fn(),
-    delete: jest.fn(),
-    insert: jest.fn(),
-  },
-}));
+import { EventsService } from './events.service';
+import {
+  EVENT_READ_REPOSITORY,
+  EVENT_WRITE_REPOSITORY,
+  type EventReadRepository,
+  type EventWriteRepository,
+} from './ports/event-repository.port';
+import {
+  OUTBOX_WRITER,
+  type OutboxWriterPort,
+} from './ports/outbox-writer.port';
+import {
+  TRANSACTION_MANAGER,
+  type TransactionContext,
+  type TransactionManager,
+} from './ports/transaction-manager.port';
 
 describe('EventsService', () => {
   let service: EventsService;
+  let eventWriteRepository: jest.Mocked<EventWriteRepository>;
+  let outboxWriter: jest.Mocked<OutboxWriterPort>;
+
+  const mockTx: TransactionContext = {};
 
   beforeEach(async () => {
+    const transactionManager: TransactionManager = {
+      runInTransaction: jest.fn((work) => work(mockTx)),
+    };
+
+    const eventReadRepository: jest.Mocked<EventReadRepository> = {
+      findAll: jest.fn(),
+      findById: jest.fn(),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
-      providers: [EventsService],
+      providers: [
+        EventsService,
+        { provide: TRANSACTION_MANAGER, useValue: transactionManager },
+        { provide: EVENT_READ_REPOSITORY, useValue: eventReadRepository },
+        {
+          provide: EVENT_WRITE_REPOSITORY,
+          useValue: {
+            findByIdForUpdate: jest.fn(),
+            create: jest.fn(),
+            update: jest.fn(),
+            delete: jest.fn(),
+          },
+        },
+        {
+          provide: OUTBOX_WRITER,
+          useValue: {
+            record: jest.fn(),
+          },
+        },
+      ],
     }).compile();
-    service = module.get<EventsService>(EventsService);
+
+    service = module.get(EventsService);
+    eventWriteRepository = module.get(EVENT_WRITE_REPOSITORY);
+    outboxWriter = module.get(OUTBOX_WRITER);
   });
 
   afterEach(() => {
@@ -42,27 +81,26 @@ describe('EventsService', () => {
       const mockEvent = {
         id: 'event-123',
         name: 'Concert',
+        description: null,
         location: 'NYC',
         startsAt: new Date('2026-12-01'),
         capacity: 100,
         createdBy: userId,
         createdAt: new Date(),
+        updatedAt: new Date(),
       };
 
-      (db.transaction as jest.Mock).mockImplementation(async (callback: any) => {
-        return callback({
-          insert: jest.fn().mockReturnValue({
-            values: jest.fn().mockReturnValue({
-              returning: jest.fn().mockResolvedValue([mockEvent]),
-            }),
-          }),
-        });
-      });
+      eventWriteRepository.create.mockResolvedValue(mockEvent);
 
       const result = await service.create(dto, userId);
 
       expect(result).toEqual(mockEvent);
-      expect(db.transaction).toHaveBeenCalled();
+      expect(outboxWriter.record).toHaveBeenCalledWith(
+        mockTx,
+        'event.created',
+        mockEvent.id,
+        expect.objectContaining({ eventId: mockEvent.id }),
+      );
     });
   });
 
@@ -75,34 +113,30 @@ describe('EventsService', () => {
       const mockEvent = {
         id: 'event-123',
         name: 'Concert',
+        description: null,
         location: 'NYC',
         startsAt: new Date('2026-12-01'),
         capacity: 100,
         createdBy: userId,
+        createdAt: new Date(),
+        updatedAt: new Date(),
       };
 
-      (db.transaction as jest.Mock).mockImplementation(async (callback: any) => {
-        return callback({
-          select: jest.fn().mockReturnValue({
-            from: jest.fn().mockReturnValue({
-              where: jest.fn().mockReturnValue({
-                for: jest.fn().mockResolvedValue([mockEvent]),
-              }),
-            }),
-          }),
-          update: jest.fn().mockReturnValue({
-            set: jest.fn().mockReturnValue({
-              where: jest.fn().mockReturnValue({
-                returning: jest.fn().mockResolvedValue([{ ...mockEvent, name: 'Updated Concert' }]),
-              }),
-            }),
-          }),
-        });
+      eventWriteRepository.findByIdForUpdate.mockResolvedValue(mockEvent);
+      eventWriteRepository.update.mockResolvedValue({
+        ...mockEvent,
+        name: 'Updated Concert',
       });
 
       const result = await service.update(eventId, dto, userId);
 
       expect(result.name).toBe('Updated Concert');
+      expect(outboxWriter.record).toHaveBeenCalledWith(
+        mockTx,
+        'event.updated',
+        eventId,
+        expect.objectContaining({ name: 'Updated Concert' }),
+      );
     });
 
     it('should reject update from non-owner', async () => {
@@ -110,28 +144,21 @@ describe('EventsService', () => {
       const dto: UpdateEventDto = { name: 'Updated Concert' };
       const userId = 'user-456';
 
-      const mockEvent = {
+      eventWriteRepository.findByIdForUpdate.mockResolvedValue({
         id: 'event-123',
         name: 'Concert',
+        description: null,
         location: 'NYC',
         startsAt: new Date('2026-12-01'),
         capacity: 100,
         createdBy: 'user-123',
-      };
-
-      (db.transaction as jest.Mock).mockImplementation(async (callback: any) => {
-        return callback({
-          select: jest.fn().mockReturnValue({
-            from: jest.fn().mockReturnValue({
-              where: jest.fn().mockReturnValue({
-                for: jest.fn().mockResolvedValue([mockEvent]),
-              }),
-            }),
-          }),
-        });
+        createdAt: new Date(),
+        updatedAt: new Date(),
       });
 
-      await expect(service.update(eventId, dto, userId)).rejects.toThrow('You can only modify your own events');
+      await expect(service.update(eventId, dto, userId)).rejects.toThrow(
+        'You can only modify your own events',
+      );
     });
   });
 
@@ -140,64 +167,49 @@ describe('EventsService', () => {
       const eventId = 'event-123';
       const userId = 'user-123';
 
-      const mockEvent = {
+      eventWriteRepository.findByIdForUpdate.mockResolvedValue({
         id: 'event-123',
         name: 'Concert',
+        description: null,
         location: 'NYC',
         startsAt: new Date('2026-12-01'),
         capacity: 100,
         createdBy: userId,
-      };
-
-      (db.transaction as jest.Mock).mockImplementation(async (callback: any) => {
-        return callback({
-          select: jest.fn().mockReturnValue({
-            from: jest.fn().mockReturnValue({
-              where: jest.fn().mockReturnValue({
-                for: jest.fn().mockResolvedValue([mockEvent]),
-              }),
-            }),
-          }),
-          delete: jest.fn().mockReturnValue({
-            where: jest.fn().mockResolvedValue(undefined),
-          }),
-          insert: jest.fn().mockReturnValue({
-            values: jest.fn().mockResolvedValue(undefined),
-          }),
-        });
+        createdAt: new Date(),
+        updatedAt: new Date(),
       });
 
       const result = await service.remove(eventId, userId);
 
       expect(result.message).toBe('Event deleted successfully');
+      expect(eventWriteRepository.delete).toHaveBeenCalledWith(mockTx, eventId);
+      expect(outboxWriter.record).toHaveBeenCalledWith(
+        mockTx,
+        'event.deleted',
+        eventId,
+        { eventId },
+      );
     });
 
     it('should reject delete from non-owner', async () => {
       const eventId = 'event-123';
       const userId = 'user-456';
 
-      const mockEvent = {
+      eventWriteRepository.findByIdForUpdate.mockResolvedValue({
         id: 'event-123',
         name: 'Concert',
+        description: null,
         location: 'NYC',
         startsAt: new Date('2026-12-01'),
         capacity: 100,
         createdBy: 'user-123',
-      };
-
-      (db.transaction as jest.Mock).mockImplementation(async (callback: any) => {
-        return callback({
-          select: jest.fn().mockReturnValue({
-            from: jest.fn().mockReturnValue({
-              where: jest.fn().mockReturnValue({
-                for: jest.fn().mockResolvedValue([mockEvent]),
-              }),
-            }),
-          }),
-        });
+        createdAt: new Date(),
+        updatedAt: new Date(),
       });
 
-      await expect(service.remove(eventId, userId)).rejects.toThrow('You can only modify your own events');
+      await expect(service.remove(eventId, userId)).rejects.toThrow(
+        'You can only modify your own events',
+      );
     });
   });
 });

@@ -1,60 +1,71 @@
 import {
   ForbiddenException,
+  Inject,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { and, eq } from 'drizzle-orm';
 import { KafkaTopics } from '@event-ticketing/shared';
-import { db } from '../database/database';
-import { events, outboxEvents } from '../database/schema';
 import { CreateEventDto } from './dto/create-event.dto';
 import { UpdateEventDto } from './dto/update-event.dto';
+import {
+  EVENT_READ_REPOSITORY,
+  EVENT_WRITE_REPOSITORY,
+  type EventReadRepository,
+  type EventWriteRepository,
+} from './ports/event-repository.port';
+import {
+  OUTBOX_WRITER,
+  type OutboxWriterPort,
+} from './ports/outbox-writer.port';
+import {
+  TRANSACTION_MANAGER,
+  type TransactionContext,
+  type TransactionManager,
+} from './ports/transaction-manager.port';
 
 @Injectable()
 export class EventsService {
+  constructor(
+    @Inject(TRANSACTION_MANAGER)
+    private readonly transactionManager: TransactionManager,
+    @Inject(EVENT_READ_REPOSITORY)
+    private readonly eventReadRepository: EventReadRepository,
+    @Inject(EVENT_WRITE_REPOSITORY)
+    private readonly eventWriteRepository: EventWriteRepository,
+    @Inject(OUTBOX_WRITER)
+    private readonly outboxWriter: OutboxWriterPort,
+  ) {}
+
   async findAll() {
-    return db.select().from(events);
+    return this.eventReadRepository.findAll();
   }
 
   async findOne(eventId: string) {
-    const [event] = await db
-      .select()
-      .from(events)
-      .where(eq(events.id, eventId))
-      .limit(1);
-
+    const event = await this.eventReadRepository.findById(eventId);
     if (!event) {
       throw new NotFoundException('Event not found');
     }
-
     return event;
   }
 
   async create(dto: CreateEventDto, userId: string) {
-    return db.transaction(async (tx) => {
-      const [event] = await tx
-        .insert(events)
-        .values({
-          name: dto.name,
-          description: dto.description,
-          location: dto.location,
-          startsAt: new Date(dto.startsAt),
-          capacity: dto.capacity,
-          createdBy: userId,
-        })
-        .returning();
+    return this.transactionManager.runInTransaction(async (tx) => {
+      const event = await this.eventWriteRepository.create(tx, {
+        name: dto.name,
+        description: dto.description,
+        location: dto.location,
+        startsAt: new Date(dto.startsAt),
+        capacity: dto.capacity,
+        createdBy: userId,
+      });
 
-      await tx.insert(outboxEvents).values({
-        type: KafkaTopics.EVENT_CREATED,
-        aggregateId: event.id,
-        payload: JSON.stringify({
-          eventId: event.id,
-          name: event.name,
-          location: event.location,
-          startsAt: event.startsAt,
-          capacity: event.capacity,
-          createdBy: event.createdBy,
-        }),
+      await this.outboxWriter.record(tx, KafkaTopics.EVENT_CREATED, event.id, {
+        eventId: event.id,
+        name: event.name,
+        location: event.location,
+        startsAt: event.startsAt,
+        capacity: event.capacity,
+        createdBy: event.createdBy,
       });
 
       return event;
@@ -67,42 +78,23 @@ export class EventsService {
     userId: string,
     isAdmin = false,
   ) {
-    return db.transaction(async (tx) => {
-      const [existingEvent] = await tx
-        .select()
-        .from(events)
-        .where(eq(events.id, eventId))
-        .for('update');
+    return this.transactionManager.runInTransaction(async (tx) => {
+      await this.findAuthorizedEventForUpdate(tx, eventId, userId, isAdmin);
 
-      if (!existingEvent) {
-        throw new NotFoundException('Event not found');
-      }
+      const updatedEvent = await this.eventWriteRepository.update(tx, eventId, {
+        ...(dto.name !== undefined && { name: dto.name }),
+        ...(dto.description !== undefined && { description: dto.description }),
+        ...(dto.location !== undefined && { location: dto.location }),
+        ...(dto.startsAt !== undefined && { startsAt: new Date(dto.startsAt) }),
+        ...(dto.capacity !== undefined && { capacity: dto.capacity }),
+        updatedAt: new Date(),
+      });
 
-      if (!isAdmin && existingEvent.createdBy !== userId) {
-        throw new ForbiddenException('You can only modify your own events');
-      }
-
-      const [updatedEvent] = await tx
-        .update(events)
-        .set({
-          ...(dto.name !== undefined && { name: dto.name }),
-          ...(dto.description !== undefined && {
-            description: dto.description,
-          }),
-          ...(dto.location !== undefined && { location: dto.location }),
-          ...(dto.startsAt !== undefined && {
-            startsAt: new Date(dto.startsAt),
-          }),
-          ...(dto.capacity !== undefined && { capacity: dto.capacity }),
-          updatedAt: new Date(),
-        })
-        .where(eq(events.id, eventId))
-        .returning();
-
-      await tx.insert(outboxEvents).values({
-        type: KafkaTopics.EVENT_UPDATED,
-        aggregateId: updatedEvent.id,
-        payload: JSON.stringify({
+      await this.outboxWriter.record(
+        tx,
+        KafkaTopics.EVENT_UPDATED,
+        updatedEvent.id,
+        {
           eventId: updatedEvent.id,
           name: updatedEvent.name,
           description: updatedEvent.description,
@@ -110,40 +102,46 @@ export class EventsService {
           startsAt: updatedEvent.startsAt,
           capacity: updatedEvent.capacity,
           createdBy: updatedEvent.createdBy,
-        }),
-      });
+        },
+      );
 
       return updatedEvent;
     });
   }
 
   async remove(eventId: string, userId: string, isAdmin = false) {
-    return db.transaction(async (tx) => {
-      const [existingEvent] = await tx
-        .select()
-        .from(events)
-        .where(eq(events.id, eventId))
-        .for('update');
+    return this.transactionManager.runInTransaction(async (tx) => {
+      await this.findAuthorizedEventForUpdate(tx, eventId, userId, isAdmin);
 
-      if (!existingEvent) {
-        throw new NotFoundException('Event not found');
-      }
+      await this.eventWriteRepository.delete(tx, eventId);
 
-      if (!isAdmin && existingEvent.createdBy !== userId) {
-        throw new ForbiddenException('You can only modify your own events');
-      }
-
-      await tx.delete(events).where(eq(events.id, eventId));
-
-      await tx.insert(outboxEvents).values({
-        type: KafkaTopics.EVENT_DELETED,
-        aggregateId: eventId,
-        payload: JSON.stringify({
-          eventId,
-        }),
+      await this.outboxWriter.record(tx, KafkaTopics.EVENT_DELETED, eventId, {
+        eventId,
       });
 
       return { message: 'Event deleted successfully', eventId };
     });
+  }
+
+  private async findAuthorizedEventForUpdate(
+    tx: TransactionContext,
+    eventId: string,
+    userId: string,
+    isAdmin: boolean,
+  ) {
+    const existingEvent = await this.eventWriteRepository.findByIdForUpdate(
+      tx,
+      eventId,
+    );
+
+    if (!existingEvent) {
+      throw new NotFoundException('Event not found');
+    }
+
+    if (!isAdmin && existingEvent.createdBy !== userId) {
+      throw new ForbiddenException('You can only modify your own events');
+    }
+
+    return existingEvent;
   }
 }

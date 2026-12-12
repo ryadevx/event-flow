@@ -1,54 +1,63 @@
 import {
   ConflictException,
+  Inject,
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
-import { JwtService } from '@nestjs/jwt';
-import * as argon2 from 'argon2';
-import { eq } from 'drizzle-orm';
 import { KafkaTopics } from '@event-ticketing/shared';
-import { db } from '../database/database';
-import { outboxEvents, users } from '../database/schema';
-import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
+import { RegisterDto } from './dto/register.dto';
+import {
+  OUTBOX_WRITER,
+  type OutboxWriterPort,
+} from './ports/outbox-writer.port';
+import {
+  PASSWORD_HASHER,
+  type PasswordHasherPort,
+} from './ports/password-hasher.port';
+import { TOKEN_SIGNER, type TokenSignerPort } from './ports/token-signer.port';
+import {
+  TRANSACTION_MANAGER,
+  type TransactionManager,
+} from './ports/transaction-manager.port';
+import {
+  USER_REPOSITORY,
+  type UserRepositoryPort,
+} from './ports/user-repository.port';
 
 @Injectable()
 export class AuthService {
-  constructor(private readonly jwtService: JwtService) {}
+  constructor(
+    @Inject(TRANSACTION_MANAGER)
+    private readonly transactionManager: TransactionManager,
+    @Inject(USER_REPOSITORY)
+    private readonly userRepository: UserRepositoryPort,
+    @Inject(PASSWORD_HASHER)
+    private readonly passwordHasher: PasswordHasherPort,
+    @Inject(TOKEN_SIGNER)
+    private readonly tokenSigner: TokenSignerPort,
+    @Inject(OUTBOX_WRITER)
+    private readonly outboxWriter: OutboxWriterPort,
+  ) {}
 
   async register(dto: RegisterDto) {
-    const passwordHash = await argon2.hash(dto.password);
+    const passwordHash = await this.passwordHasher.hash(dto.password);
 
-    return db.transaction(async (tx) => {
-      const [user] = await tx
-        .insert(users)
-        .values({
-          email: dto.email,
-          passwordHash,
-          role: 'CUSTOMER',
-        })
-        .onConflictDoNothing({
-          target: users.email,
-        })
-        .returning({
-          id: users.id,
-          email: users.email,
-          role: users.role,
-          createdAt: users.createdAt,
-        });
+    return this.transactionManager.runInTransaction(async (tx) => {
+      const user = await this.userRepository.createIfEmailAvailable(tx, {
+        email: dto.email,
+        passwordHash,
+        role: 'CUSTOMER',
+      });
 
       if (!user) {
         throw new ConflictException('Email already registered');
       }
 
-      await tx.insert(outboxEvents).values({
-        type: KafkaTopics.USER_REGISTERED,
-        aggregateId: user.id,
-        payload: JSON.stringify({
-          userId: user.id,
-          email: user.email,
-          role: user.role,
-        }),
+      await this.outboxWriter.record(tx, KafkaTopics.USER_REGISTERED, user.id, {
+        userId: user.id,
+        email: user.email,
+        role: user.role,
       });
 
       return user;
@@ -56,19 +65,13 @@ export class AuthService {
   }
 
   async validateUser(dto: LoginDto) {
-    const result = await db
-      .select()
-      .from(users)
-      .where(eq(users.email, dto.email))
-      .limit(1);
-
-    const user = result[0];
+    const user = await this.userRepository.findByEmail(dto.email);
 
     if (!user) {
       throw new UnauthorizedException('Invalid credentials');
     }
 
-    const validPassword = await argon2.verify(
+    const validPassword = await this.passwordHasher.verify(
       user.passwordHash,
       dto.password,
     );
@@ -87,7 +90,7 @@ export class AuthService {
   async login(dto: LoginDto) {
     const user = await this.validateUser(dto);
 
-    const accessToken = await this.jwtService.signAsync({
+    const accessToken = await this.tokenSigner.sign({
       sub: user.id,
       email: user.email,
       role: user.role,

@@ -27,6 +27,7 @@ async function bootstrap() {
     },
   });
 
+  app.enableShutdownHooks();
   await app.startAllMicroservices();
 
   await app.listen(process.env.PORT ?? 3004);
