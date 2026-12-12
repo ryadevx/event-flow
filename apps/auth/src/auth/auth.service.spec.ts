@@ -1,25 +1,79 @@
+import { jest } from '@jest/globals';
 import { Test, TestingModule } from '@nestjs/testing';
 import { AuthService } from './auth.service';
-import { db } from '../database/database';
-import { users } from '../database/schema';
-import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
-
-jest.mock('../database/database', () => ({
-  db: {
-    transaction: jest.fn(),
-    select: jest.fn(),
-  },
-}));
+import { RegisterDto } from './dto/register.dto';
+import {
+  OUTBOX_WRITER,
+  type OutboxWriterPort,
+} from './ports/outbox-writer.port';
+import {
+  PASSWORD_HASHER,
+  type PasswordHasherPort,
+} from './ports/password-hasher.port';
+import { TOKEN_SIGNER, type TokenSignerPort } from './ports/token-signer.port';
+import {
+  TRANSACTION_MANAGER,
+  type TransactionContext,
+  type TransactionManager,
+} from './ports/transaction-manager.port';
+import {
+  USER_REPOSITORY,
+  type UserRepositoryPort,
+} from './ports/user-repository.port';
 
 describe('AuthService', () => {
   let service: AuthService;
+  let userRepository: jest.Mocked<UserRepositoryPort>;
+  let passwordHasher: jest.Mocked<PasswordHasherPort>;
+  let tokenSigner: jest.Mocked<TokenSignerPort>;
+  let outboxWriter: jest.Mocked<OutboxWriterPort>;
+
+  const mockTx: TransactionContext = {};
 
   beforeEach(async () => {
+    const transactionManager: TransactionManager = {
+      runInTransaction: jest.fn((work) => work(mockTx)),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
-      providers: [AuthService],
+      providers: [
+        AuthService,
+        { provide: TRANSACTION_MANAGER, useValue: transactionManager },
+        {
+          provide: USER_REPOSITORY,
+          useValue: {
+            createIfEmailAvailable: jest.fn(),
+            findByEmail: jest.fn(),
+          },
+        },
+        {
+          provide: PASSWORD_HASHER,
+          useValue: {
+            hash: jest.fn().mockResolvedValue('hashed-password'),
+            verify: jest.fn(),
+          },
+        },
+        {
+          provide: TOKEN_SIGNER,
+          useValue: {
+            sign: jest.fn().mockResolvedValue('mock-jwt-token'),
+          },
+        },
+        {
+          provide: OUTBOX_WRITER,
+          useValue: {
+            record: jest.fn(),
+          },
+        },
+      ],
     }).compile();
-    service = module.get<AuthService>(AuthService);
+
+    service = module.get(AuthService);
+    userRepository = module.get(USER_REPOSITORY);
+    passwordHasher = module.get(PASSWORD_HASHER);
+    tokenSigner = module.get(TOKEN_SIGNER);
+    outboxWriter = module.get(OUTBOX_WRITER);
   });
 
   afterEach(() => {
@@ -28,7 +82,10 @@ describe('AuthService', () => {
 
   describe('register', () => {
     it('should register a new user successfully', async () => {
-      const dto: RegisterDto = { email: 'test@example.com', password: 'password123' };
+      const dto: RegisterDto = {
+        email: 'test@example.com',
+        password: 'password123',
+      };
 
       const mockUser = {
         id: 'user-123',
@@ -37,46 +94,44 @@ describe('AuthService', () => {
         createdAt: new Date(),
       };
 
-      (db.transaction as jest.Mock).mockImplementation(async (callback: any) => {
-        return callback({
-          insert: jest.fn().mockReturnValue({
-            values: jest.fn().mockReturnValue({
-              onConflictDoNothing: jest.fn().mockReturnValue({
-                returning: jest.fn().mockResolvedValue([mockUser]),
-              }),
-            }),
-          }),
-        });
-      });
+      userRepository.createIfEmailAvailable.mockResolvedValue(mockUser);
 
       const result = await service.register(dto);
 
       expect(result).toEqual(mockUser);
-      expect(db.transaction).toHaveBeenCalled();
+      expect(passwordHasher.hash).toHaveBeenCalledWith(dto.password);
+      expect(outboxWriter.record).toHaveBeenCalledWith(
+        mockTx,
+        'user.registered',
+        mockUser.id,
+        {
+          userId: mockUser.id,
+          email: mockUser.email,
+          role: mockUser.role,
+        },
+      );
     });
 
     it('should return ConflictException for duplicate email', async () => {
-      const dto: RegisterDto = { email: 'test@example.com', password: 'password123' };
+      const dto: RegisterDto = {
+        email: 'test@example.com',
+        password: 'password123',
+      };
 
-      (db.transaction as jest.Mock).mockImplementation(async (callback: any) => {
-        return callback({
-          insert: jest.fn().mockReturnValue({
-            values: jest.fn().mockReturnValue({
-              onConflictDoNothing: jest.fn().mockReturnValue({
-                returning: jest.fn().mockResolvedValue([]),
-              }),
-            }),
-          }),
-        });
-      });
+      userRepository.createIfEmailAvailable.mockResolvedValue(null);
 
-      await expect(service.register(dto)).rejects.toThrow('Email already registered');
+      await expect(service.register(dto)).rejects.toThrow(
+        'Email already registered',
+      );
     });
   });
 
   describe('login', () => {
     it('should login successfully with valid credentials', async () => {
-      const dto: LoginDto = { email: 'test@example.com', password: 'password123' };
+      const dto: LoginDto = {
+        email: 'test@example.com',
+        password: 'password123',
+      };
 
       const mockUser = {
         id: 'user-123',
@@ -85,52 +140,44 @@ describe('AuthService', () => {
         passwordHash: 'hashed-password',
       };
 
-      (db.select as jest.Mock).mockReturnValue({
-        from: jest.fn().mockReturnValue({
-          where: jest.fn().mockReturnValue({
-            limit: jest.fn().mockResolvedValue([mockUser]),
-          }),
-        }),
-      });
+      userRepository.findByEmail.mockResolvedValue(mockUser);
+      passwordHasher.verify.mockResolvedValue(true);
 
       const result = await service.login(dto);
 
-      expect(result).toBeDefined();
-      expect(result.accessToken).toBeDefined();
-      expect(result.user).toBeDefined();
+      expect(result.accessToken).toBe('mock-jwt-token');
+      expect(result.user).toEqual({
+        id: 'user-123',
+        email: 'test@example.com',
+        role: 'CUSTOMER',
+      });
+      expect(tokenSigner.sign).toHaveBeenCalled();
     });
 
     it('should reject login with invalid email', async () => {
-      const dto: LoginDto = { email: 'nonexistent@example.com', password: 'password123' };
+      const dto: LoginDto = {
+        email: 'nonexistent@example.com',
+        password: 'password123',
+      };
 
-      (db.select as jest.Mock).mockReturnValue({
-        from: jest.fn().mockReturnValue({
-          where: jest.fn().mockReturnValue({
-            limit: jest.fn().mockResolvedValue([]),
-          }),
-        }),
-      });
+      userRepository.findByEmail.mockResolvedValue(null);
 
       await expect(service.login(dto)).rejects.toThrow('Invalid credentials');
     });
 
     it('should reject login with invalid password', async () => {
-      const dto: LoginDto = { email: 'test@example.com', password: 'wrong-password' };
+      const dto: LoginDto = {
+        email: 'test@example.com',
+        password: 'wrong-password',
+      };
 
-      const mockUser = {
+      userRepository.findByEmail.mockResolvedValue({
         id: 'user-123',
         email: 'test@example.com',
         role: 'CUSTOMER',
         passwordHash: 'hashed-password',
-      };
-
-      (db.select as jest.Mock).mockReturnValue({
-        from: jest.fn().mockReturnValue({
-          where: jest.fn().mockReturnValue({
-            limit: jest.fn().mockResolvedValue([mockUser]),
-          }),
-        }),
       });
+      passwordHasher.verify.mockResolvedValue(false);
 
       await expect(service.login(dto)).rejects.toThrow('Invalid credentials');
     });

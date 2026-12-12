@@ -16,6 +16,7 @@ async function bootstrap() {
     allowedHeaders: ['Authorization', 'Content-Type', 'Idempotency-Key'],
   });
 
+  app.enableShutdownHooks();
   await app.listen(process.env.PORT ?? 3000);
 }
 

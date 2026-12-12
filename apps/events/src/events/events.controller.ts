@@ -11,18 +11,18 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
-import type { Request } from 'express';
+import {
+  type AuthenticatedRequest,
+  JwtAuthGuard,
+} from '@event-ticketing/shared';
 
-import { EventsService } from './events.service';
 import { CreateEventDto } from './dto/create-event.dto';
 import { UpdateEventDto } from './dto/update-event.dto';
-import { JwtAuthGuard } from '@event-ticketing/shared';
+import { EventsService } from './events.service';
 
 @Controller('events')
 export class EventsController {
-  constructor(
-    private readonly eventsService: EventsService,
-  ) {}
+  constructor(private readonly eventsService: EventsService) {}
 
   @Get()
   findAll() {
@@ -37,15 +37,8 @@ export class EventsController {
   @Post()
   @UseGuards(JwtAuthGuard)
   @Throttle({ default: { limit: 10, ttl: 60000 } })
-  create(
-    @Body() dto: CreateEventDto,
-    @Req() request: Request,
-  ) {
-    const user = request.user as {
-      sub: string;
-      email: string;
-      role: string;
-    };
+  create(@Body() dto: CreateEventDto, @Req() request: AuthenticatedRequest) {
+    const user = request.user;
 
     if (user.role !== 'ORGANIZER' && user.role !== 'ADMIN') {
       throw new ForbiddenException(
@@ -61,13 +54,9 @@ export class EventsController {
   update(
     @Param('id') eventId: string,
     @Body() dto: UpdateEventDto,
-    @Req() request: Request,
+    @Req() request: AuthenticatedRequest,
   ) {
-    const user = request.user as {
-      sub: string;
-      email: string;
-      role: string;
-    };
+    const user = request.user;
 
     if (user.role !== 'ORGANIZER' && user.role !== 'ADMIN') {
       throw new ForbiddenException(
@@ -85,15 +74,8 @@ export class EventsController {
 
   @Delete(':id')
   @UseGuards(JwtAuthGuard)
-  remove(
-    @Param('id') eventId: string,
-    @Req() request: Request,
-  ) {
-    const user = request.user as {
-      sub: string;
-      email: string;
-      role: string;
-    };
+  remove(@Param('id') eventId: string, @Req() request: AuthenticatedRequest) {
+    const user = request.user;
 
     if (user.role !== 'ORGANIZER' && user.role !== 'ADMIN') {
       throw new ForbiddenException(

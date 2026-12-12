@@ -6,9 +6,12 @@ import {
 } from '@nestjs/common';
 import { ClientKafka } from '@nestjs/microservices';
 import { firstValueFrom } from 'rxjs';
+import type { MessagePublisherPort } from './ports/message-publisher.port';
 
 @Injectable()
-export class KafkaService implements OnModuleInit, OnModuleDestroy {
+export class KafkaService
+  implements OnModuleInit, OnModuleDestroy, MessagePublisherPort
+{
   constructor(
     @Inject('KAFKA_SERVICE')
     private readonly kafkaClient: ClientKafka,

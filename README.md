@@ -21,7 +21,8 @@ The platform follows a **Database-per-Service** architecture. Client traffic ent
 
 ```mermaid
 flowchart TD
-    Client[Web / Mobile Clients] -->|HTTP / REST| Gateway[API Gateway :3000]
+    Client[Web / Mobile Clients] -->|HTTP / REST :80| Nginx[Nginx Edge Reverse Proxy :80]
+    Nginx -->|least_conn Load Balancer| Gateway[API Gateway :3000]
 
     subgraph Edge Layer
         Gateway -->|Reverse Proxy / Auth Guard| AuthHTTP[Auth Service :3001]
@@ -62,6 +63,7 @@ flowchart TD
 
 | Layer | Technology | Rationale |
 |---|---|---|
+| **Edge Reverse Proxy** | [Nginx 1.27](https://nginx.org/) | High-performance C-based edge proxy with `least_conn` Layer-7 load balancing and client IP forwarding. |
 | **Framework** | [NestJS 12](https://nestjs.com/) | Enterprise TypeScript framework with modular dependency injection. |
 | **Monorepo Tooling** | [pnpm workspaces](https://pnpm.io/) | Fast, disk-efficient package management and monorepo orchestration. |
 | **Database ORM** | [Drizzle ORM](https://orm.drizzle.team/) | Type-safe SQL builder with minimal runtime overhead and schema-first migrations. |
@@ -319,6 +321,9 @@ even/
 ├── infrastructure/
 │   ├── docker-compose.yml    # Full local infrastructure orchestrator
 │   ├── Dockerfile.migrations # Automated migration runner
+│   ├── migrate.sh            # Database migration runner script
+│   ├── nginx/
+│   │   └── nginx.conf        # Edge reverse proxy & least_conn load balancer
 │   └── postgres/init.sql     # Multi-database initializer
 ├── test.sh                   # End-to-end integration test suite
 ├── .env.example              # Environment template

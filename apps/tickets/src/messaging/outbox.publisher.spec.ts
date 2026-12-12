@@ -1,27 +1,37 @@
+import { jest } from '@jest/globals';
 import { Test, TestingModule } from '@nestjs/testing';
-import { OutboxPublisher } from './outbox.publisher';
+import { DATABASE_CONNECTION } from '../database/database.module';
 import { KafkaService } from './kafka.service';
-import { db } from '../database/database';
-
-jest.mock('../database/database', () => ({
-  db: {
-    transaction: jest.fn(),
-    update: jest.fn(),
-  },
-}));
+import { OutboxPublisher } from './outbox.publisher';
 
 describe('OutboxPublisher', () => {
   let publisher: OutboxPublisher;
   let kafkaService: KafkaService;
+  let mockDb: { transaction: jest.Mock };
+  let mockTxUpdate: jest.Mock;
 
   beforeEach(async () => {
+    mockTxUpdate = jest.fn().mockReturnValue({
+      set: jest.fn().mockReturnValue({
+        where: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
+      }),
+    });
+
+    mockDb = {
+      transaction: jest.fn(),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         OutboxPublisher,
         {
+          provide: DATABASE_CONNECTION,
+          useValue: mockDb,
+        },
+        {
           provide: KafkaService,
           useValue: {
-            publish: jest.fn().mockResolvedValue(undefined),
+            publish: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
           },
         },
       ],
@@ -36,7 +46,7 @@ describe('OutboxPublisher', () => {
   });
 
   describe('publishPendingEvents', () => {
-    it('should publish pending events to Kafka', async () => {
+    it('should publish pending events and mark published_at after Kafka ack', async () => {
       const mockEvent = {
         id: 'event-123',
         type: 'ticket.purchased',
@@ -46,18 +56,14 @@ describe('OutboxPublisher', () => {
         publishedAt: null,
       };
 
-      (db.transaction as jest.Mock).mockImplementation(async (callback: any) => {
-        return callback({
-          execute: jest.fn().mockResolvedValue({
-            rows: [mockEvent],
-          }),
-          update: jest.fn().mockReturnValue({
-            set: jest.fn().mockReturnValue({
-              where: jest.fn().mockResolvedValue(undefined),
-            }),
-          }),
-        });
-      });
+      mockDb.transaction.mockImplementation(async (callback: any) =>
+        callback({
+          execute: jest
+            .fn<() => Promise<{ rows: unknown[] }>>()
+            .mockResolvedValue({ rows: [mockEvent] }),
+          update: mockTxUpdate,
+        }),
+      );
 
       await (publisher as any).publishPendingEvents();
 
@@ -69,6 +75,7 @@ describe('OutboxPublisher', () => {
         }),
         'ticket-123',
       );
+      expect(mockTxUpdate).toHaveBeenCalledTimes(1);
     });
 
     it('should skip execution when already publishing', async () => {
@@ -76,10 +83,10 @@ describe('OutboxPublisher', () => {
 
       await (publisher as any).publishPendingEvents();
 
-      expect(db.transaction).not.toHaveBeenCalled();
+      expect(mockDb.transaction).not.toHaveBeenCalled();
     });
 
-    it('should reset published_at on Kafka failure', async () => {
+    it('should NOT mark published_at when Kafka publish fails', async () => {
       const mockEvent = {
         id: 'event-123',
         type: 'ticket.purchased',
@@ -89,30 +96,22 @@ describe('OutboxPublisher', () => {
         publishedAt: null,
       };
 
-      (db.transaction as jest.Mock).mockImplementation(async (callback: any) => {
-        return callback({
-          execute: jest.fn().mockResolvedValue({
-            rows: [mockEvent],
-          }),
-          update: jest.fn().mockReturnValue({
-            set: jest.fn().mockReturnValue({
-              where: jest.fn().mockResolvedValue(undefined),
-            }),
-          }),
-        });
-      });
-
-      (kafkaService.publish as jest.Mock).mockRejectedValue(new Error('Kafka unavailable'));
-
-      (db.update as jest.Mock).mockReturnValue({
-        set: jest.fn().mockReturnValue({
-          where: jest.fn().mockResolvedValue(undefined),
+      mockDb.transaction.mockImplementation(async (callback: any) =>
+        callback({
+          execute: jest
+            .fn<() => Promise<{ rows: unknown[] }>>()
+            .mockResolvedValue({ rows: [mockEvent] }),
+          update: mockTxUpdate,
         }),
-      });
+      );
+
+      (kafkaService.publish as jest.Mock).mockRejectedValue(
+        new Error('Kafka unavailable') as never,
+      );
 
       await (publisher as any).publishPendingEvents();
 
-      expect(db.update).toHaveBeenCalled();
+      expect(mockTxUpdate).not.toHaveBeenCalled();
     });
   });
 });

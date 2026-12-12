@@ -3,7 +3,23 @@
   "rootDir": ".",
   "testEnvironment": "node",
   "testRegex": ".e2e-spec.ts$",
+  "extensionsToTreatAsEsm": [".ts"],
   "transform": {
-    "^.+\\.(t|j)s$": "ts-jest"
-  }
+    "^.+\\.ts$": [
+      "ts-jest",
+      {
+        "useESM": true,
+        "tsconfig": {
+          "module": "esnext",
+          "moduleResolution": "bundler",
+          "rootDir": ".."
+        }
+      }
+    ]
+  },
+  "moduleNameMapper": {
+    "^@event-ticketing/shared$": "<rootDir>/../../../libs/shared/src/index.ts",
+    "^(\\.{1,2}/.*)\\.js$": "$1"
+  },
+  "transformIgnorePatterns": ["/node_modules/(?!@nestjs|@event-ticketing)"]
 }

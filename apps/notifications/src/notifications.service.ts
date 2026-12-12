@@ -1,7 +1,17 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
+import {
+  NOTIFICATION_CHANNELS,
+  type NotificationChannel,
+  type NotificationPayload,
+} from './channels/notification-channel.interface';
 
 @Injectable()
 export class NotificationsService {
+  constructor(
+    @Inject(NOTIFICATION_CHANNELS)
+    private readonly channels: NotificationChannel[],
+  ) {}
+
   async sendTicketPurchasedNotification(data: {
     ticketId: string;
     eventId: string;
@@ -10,7 +20,12 @@ export class NotificationsService {
   }) {
     const message = `Ticket purchased successfully. Ticket ID: ${data.ticketId}, Event ID: ${data.eventId}, Quantity: ${data.quantity}`;
 
-    console.log('NOTIFICATION:', message);
+    const payload: NotificationPayload = {
+      ...data,
+      message,
+    };
+
+    await Promise.all(this.channels.map((channel) => channel.send(payload)));
 
     return {
       success: true,
